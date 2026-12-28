@@ -2,9 +2,13 @@
 
 AI subscription quotas in Waybar, with a glass and ASCII panel on click.
 
-```
-[ CL 4% | CX 31% | GM -- ]
-```
+![The bar and the panel on the desktop](docs/images/desktop.png)
+
+| Quotas | Config |
+|---|---|
+| ![Quotas of each provider](docs/images/panel.png) | ![Choosing and sorting providers](docs/images/config.png) |
+
+The numbers are examples. The desktop is [ascii-dotfiles](https://github.com/crxsx0/ascii-dotfiles).
 
 Written from scratch with the Python standard library: no packages, no background service.
 
