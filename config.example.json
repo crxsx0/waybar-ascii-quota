@@ -1,0 +1,33 @@
+{
+  "show": "used",
+  "bar_window": "session",
+  "refresh_minutes": 5,
+  "warning": 70,
+  "critical": 90,
+  "providers": [
+    { "id": "claude", "name": "Claude", "label": "CL", "enabled": true },
+    { "id": "codex", "name": "Codex", "label": "CX", "enabled": true },
+    { "id": "gemini", "name": "Gemini", "label": "GM", "enabled": true },
+    { "id": "antigravity", "name": "Antigravity", "label": "AG", "enabled": false }
+  ],
+  "style": {
+    "animations": true,
+    "font": "JetBrains Mono",
+    "font_size": 14,
+    "icon_size": 22,
+    "width": 470,
+    "margin_top": 10,
+    "margin_right": 14,
+    "radius": 22,
+    "tint": 0.45,
+    "sheen": 0.12,
+    "background": "#080808",
+    "text": "#e1e1e1",
+    "muted": "#aaaaaa",
+    "dim": "#7a7a7a",
+    "border": "#40ffffff",
+    "bar_length": 16,
+    "bar_full": "#",
+    "bar_empty": "-"
+  }
+}

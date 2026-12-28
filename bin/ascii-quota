@@ -1,0 +1,268 @@
+#!/usr/bin/env python3
+"""AI subscription quotas for Waybar, with a glass and ASCII panel.
+
+lib/providers.py reads the quotas. This script caches them, prints them for Waybar
+and the panel, and edits the config. Credentials and emails are never stored.
+"""
+import argparse
+import copy
+import fcntl
+import html
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "lib"))
+import providers  # noqa: E402
+
+PANEL = ROOT / "panel" / "shell.qml"
+DEFAULTS = ROOT / "config.example.json"
+CONFIG = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "ascii-quota/config.json"
+CACHE = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "ascii-quota/state.json"
+ICONS = ROOT / "icons" / "icons.json"
+ICON_FONT = "ASCII Quota Icons"
+SIGNAL = 9  # must match "signal" in the Waybar module
+
+
+class ConfigError(Exception):
+    pass
+
+
+def write_json(path, data):
+    path = path.resolve()  # keeps the link when the config lives in a dotfiles repo
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=path.name)
+    try:
+        with os.fdopen(fd, "w") as file:
+            json.dump(data, file, indent=2, ensure_ascii=False)
+            file.write("\n")
+        os.replace(tmp, path)
+    except BaseException:
+        os.unlink(tmp)
+        raise
+
+
+def load_config():
+    config = json.loads(DEFAULTS.read_text())
+    try:
+        user = json.loads(CONFIG.read_text())
+    except FileNotFoundError:
+        return config
+    except (OSError, ValueError) as error:
+        raise ConfigError(f"{CONFIG}: {error}") from error
+    if not isinstance(user, dict):
+        raise ConfigError(f"{CONFIG}: expected an object")
+    style = user.pop("style", {})
+    config.update(user)
+    if not isinstance(style, dict):
+        raise ConfigError(f"{CONFIG}: style must be an object")
+    config["style"].update(style)
+    items = config["providers"]
+    if not isinstance(items, list) or not all(isinstance(p, dict) and p.get("id") for p in items):
+        raise ConfigError(f"{CONFIG}: every provider needs an id")
+    if not isinstance(config["refresh_minutes"], (int, float)):
+        raise ConfigError(f"{CONFIG}: refresh_minutes must be a number")
+    return config
+
+
+def load_cache():
+    try:
+        data = json.loads(CACHE.read_text())
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def find(name):
+    # Waybar may start without ~/.local/bin in PATH
+    return shutil.which(name) or shutil.which(name, path=str(Path.home() / ".local/bin"))
+
+
+def refresh(config, force=False):
+    started = time.time()
+    max_age = max(1, config["refresh_minutes"]) * 60
+    enabled = [p for p in config["providers"] if p.get("enabled", True)]
+
+    def due(cache):
+        limit = started if force else started - max_age
+        return [p for p in enabled if cache.get(p["id"], {}).get("checked", 0) < limit]
+
+    cache = load_cache()
+    if not due(cache):
+        return cache
+    CACHE.parent.mkdir(parents=True, exist_ok=True)
+    with open(CACHE.with_suffix(".lock"), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        cache = load_cache()  # another process may have just refreshed it
+        pending = due(cache)
+        if pending:
+            with ThreadPoolExecutor(len(pending)) as pool:
+                results = list(pool.map(lambda p: providers.fetch(p["id"]), pending))
+            for provider, result in zip(pending, results):
+                # On failure the last good numbers stay, next to the error
+                entry = cache.get(provider["id"], {}) if "error" in result else {"updated": time.time()}
+                entry.pop("error", None)
+                cache[provider["id"]] = {**entry, **result, "checked": time.time()}
+            write_json(CACHE, cache)
+    return cache
+
+
+def view(config, cache, now=None):
+    now = now or time.time()
+    icons = json.loads(ICONS.read_text())
+    items = []
+    for item in config["providers"]:
+        entry = copy.deepcopy(cache.get(item["id"], {}))
+        for win in entry.get("windows", []):
+            if win["resets"] and win["resets"] <= now:
+                win.update(used=None, resets=None)  # that period is over: the number no longer applies
+        items.append({
+            "id": item["id"],
+            "name": item.get("name", item["id"]),
+            "label": item.get("label", item["id"][:2].upper()),
+            "icon": icons.get(item["id"], ""),
+            "enabled": item.get("enabled", True),
+            "plan": entry.get("plan", "").lower(),
+            "windows": entry.get("windows", []),
+            "updated": entry.get("updated"),
+            "error": entry.get("error"),
+        })
+    return {"show": config["show"], "style": config["style"], "providers": items}
+
+
+def bar_value(provider, mode):
+    values = [w["used"] for w in provider["windows"]]
+    if mode != "highest":
+        values = values[:1]
+    return max((v for v in values if v is not None), default=None)
+
+
+def has_icon_font():
+    try:
+        run = subprocess.run(["fc-list", ICON_FONT, "family"], capture_output=True, text=True, timeout=5)
+        return bool(run.stdout.strip())
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def waybar(config, cache):
+    icons = has_icon_font()  # without the font, the bar shows the text labels
+    state = view(config, cache)
+    enabled = [p for p in state["providers"] if p["enabled"]]
+    remaining = config["show"] == "remaining"
+    parts, lines, used = [], [], []
+    for provider in enabled:
+        value = bar_value(provider, config["bar_window"])
+        if value is not None:
+            used.append(value)
+        shown = "--" if value is None else f"{round(100 - value if remaining else value)}%"
+        stale = "!" if provider["error"] and value is not None else ""
+        name = html.escape(provider["label"])
+        if icons and provider["icon"]:
+            name = f"<span font='{ICON_FONT} 11'>{provider['icon']}</span>"
+        part = f"{name} {shown}{stale}"
+        parts.append(part if value is not None else f"<span alpha='45%'>{part}</span>")
+        lines.append(html.escape(f"{provider['name']}: {provider['error'] or shown}"))
+    highest = max(used, default=0)
+    level = "critical" if highest >= config["critical"] else "warning" if highest >= config["warning"] else "normal"
+    return {
+        "text": f"[ {' | '.join(parts)} ]" if parts else "[ quota ]",
+        "tooltip": "\n".join(lines) or "No providers enabled",
+        "class": level if used else "empty",
+        "percentage": round(highest),
+    }
+
+
+def notify_waybar():
+    subprocess.run(["pkill", f"-RTMIN+{SIGNAL}", "-x", "waybar"], stderr=subprocess.DEVNULL)
+
+
+def focused_output():
+    try:
+        run = subprocess.run(["hyprctl", "activeworkspace", "-j"], capture_output=True, text=True, timeout=2)
+        return json.loads(run.stdout).get("monitor", "")
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return ""
+
+
+def toggle():
+    qs = find("qs")
+    if not qs:
+        sys.exit("ascii-quota: quickshell is not installed")
+    closed = subprocess.run([qs, "ipc", "-p", str(PANEL), "call", "quota", "close"], capture_output=True)
+    if closed.returncode == 0:
+        return
+    env = {**os.environ, "ASCII_QUOTA_BIN": str(Path(__file__).resolve()), "ASCII_QUOTA_OUTPUT": focused_output()}
+    os.execve(qs, [qs, "-n", "-p", str(PANEL)], env)
+
+
+def edit(config, args):
+    items = config["providers"]
+    if args.command == "show":
+        config["show"] = args.value
+    else:
+        index = next((i for i, p in enumerate(items) if p["id"] == args.id), None)
+        if index is None:
+            sys.exit(f"ascii-quota: {args.id} is not in the config")
+        if args.command == "move":
+            other = index + (-1 if args.direction == "up" else 1)
+            if 0 <= other < len(items):
+                items[index], items[other] = items[other], items[index]
+        else:
+            items[index]["enabled"] = args.command == "enable"
+    write_json(CONFIG, config)
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="ascii-quota", description="AI subscription quotas for Waybar.")
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("waybar", help="print the Waybar module")
+    commands.add_parser("toggle", help="open or close the panel")
+    commands.add_parser("state", help="print the cached quotas as JSON")
+    commands.add_parser("refresh", help="read the quotas that are due").add_argument(
+        "--force", action="store_true", help="read all of them now")
+    for name in ("enable", "disable"):
+        commands.add_parser(name, help=f"{name} a provider").add_argument("id")
+    move = commands.add_parser("move", help="reorder a provider")
+    move.add_argument("id")
+    move.add_argument("direction", choices=("up", "down"))
+    commands.add_parser("show", help="show used or remaining quota").add_argument(
+        "value", choices=("used", "remaining"))
+    args = parser.parse_args()
+
+    if args.command == "toggle":
+        return toggle()
+    try:
+        config = load_config()
+    except ConfigError as error:
+        if args.command == "waybar":
+            print(json.dumps({"text": "[ quota: config ]", "tooltip": html.escape(str(error)), "class": "critical"}))
+            return
+        if args.command in ("state", "refresh"):
+            print(json.dumps({"fatal": str(error)}))
+            return
+        sys.exit(f"ascii-quota: {error}")
+
+    if args.command == "waybar":
+        print(json.dumps(waybar(config, refresh(config)), ensure_ascii=False))
+        return
+    if args.command == "refresh":
+        cache = refresh(config, args.force)
+    else:
+        if args.command != "state":
+            edit(config, args)
+        cache = load_cache()
+    print(json.dumps(view(config, cache), ensure_ascii=False), flush=True)
+    if args.command != "state":
+        notify_waybar()
+
+
+if __name__ == "__main__":
+    main()
